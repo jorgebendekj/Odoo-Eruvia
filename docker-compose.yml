@@ -19,7 +19,9 @@ services:
       - eruvia_net
 
   odoo:
-    image: odoo:18.0
+    build:
+      context: ./odoo
+      dockerfile: Dockerfile
     container_name: eruvia_odoo
     restart: unless-stopped
     depends_on:
@@ -33,6 +35,7 @@ services:
     volumes:
       - ./config/odoo.conf:/etc/odoo/odoo.conf:ro
       - ./addons:/mnt/extra-addons
+      - ./oca_addons:/mnt/oca-addons
       - odoo_data:/var/lib/odoo
     networks:
       - eruvia_net

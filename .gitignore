@@ -17,6 +17,8 @@ venv/
 # Odoo y datos
 data/
 filestore/
+oca_addons/
+backups/
 *.log
 *.sql
 *.dump
