@@ -235,6 +235,7 @@ def create_sale_and_invoice(
         "name": prod["name"],
         "product_uom_qty": 1.0,
         "price_unit": unit_price,
+        "tax_id": [(5, 0, 0)],
     })]
     if scholarship_discount_eur and scholarship_discount_eur > 0:
         sch_ids = odoo_jsonrpc(uid, password, "product.product", "search", [[("default_code", "=", "SCHOLARSHIP")]], {"limit": 1})
@@ -244,20 +245,36 @@ def create_sale_and_invoice(
                 "name": "Beca al Talento Eruvia",
                 "product_uom_qty": 1.0,
                 "price_unit": -abs(scholarship_discount_eur),
+                "tax_id": [(5, 0, 0)],
             }))
+
+    eur_ids = odoo_jsonrpc(uid, password, "res.currency", "search", [[("name", "=", "EUR")]], {"limit": 1})
+    eur_id = eur_ids[0] if eur_ids else 126
+    pl_ids = odoo_jsonrpc(uid, password, "product.pricelist", "search", [[("currency_id", "=", eur_id), ("active", "=", True)]], {"limit": 1})
 
     so_vals = {
         "partner_id": partner_id,
         "date_order": f"{sale_date} 12:00:00",
+        "currency_id": eur_id,
         "order_line": order_lines,
     }
+    if pl_ids:
+        so_vals["pricelist_id"] = pl_ids[0]
     if lead_id:
         so_vals["opportunity_id"] = lead_id
 
     so_id = odoo_jsonrpc(uid, password, "sale.order", "create", [so_vals])
     odoo_jsonrpc(uid, password, "sale.order", "action_confirm", [[so_id]])
 
-    # Crear y contabilizar factura de cliente
+    # Activar suscripción recurrente si se generó automáticamente (p. ej. MBA 6 Cuotas)
+    so_sub_info = odoo_jsonrpc(uid, password, "sale.order", "read", [[so_id], ["subscription_ids"]])[0]
+    sub_ids = so_sub_info.get("subscription_ids", [])
+    if sub_ids:
+        in_prog_stage = odoo_jsonrpc(uid, password, "sale.subscription.stage", "search", [[("type", "=", "in_progress")]], {"limit": 1})
+        if in_prog_stage:
+            odoo_jsonrpc(uid, password, "sale.subscription", "write", [sub_ids, {"stage_id": in_prog_stage[0], "date_start": sale_date}])
+
+    # Crear y contabilizar factura de cliente en EUR
     inv_wiz = odoo_jsonrpc(uid, password, "sale.advance.payment.inv", "create", [{"advance_payment_method": "delivered"}], {"context": {"active_model": "sale.order", "active_ids": [so_id]}})
     odoo_jsonrpc(uid, password, "sale.advance.payment.inv", "create_invoices", [[inv_wiz]], {"context": {"active_model": "sale.order", "active_ids": [so_id]}})
 
@@ -265,13 +282,13 @@ def create_sale_and_invoice(
     inv_ids = so_data.get("invoice_ids", [])
     payment_state = "not_paid"
     if inv_ids:
-        odoo_jsonrpc(uid, password, "account.move", "write", [inv_ids, {"invoice_date": sale_date, "date": sale_date}])
+        odoo_jsonrpc(uid, password, "account.move", "write", [inv_ids, {"invoice_date": sale_date, "date": sale_date, "currency_id": eur_id}])
         odoo_jsonrpc(uid, password, "account.move", "action_post", [inv_ids])
         if paid_via_stripe:
             j_stripe = _find_journal_id(uid, password, "stripe")
             if j_stripe:
                 ctx = {"active_model": "account.move", "active_ids": inv_ids}
-                wiz_id = odoo_jsonrpc(uid, password, "account.payment.register", "create", [{"journal_id": j_stripe, "payment_date": sale_date}], {"context": ctx})
+                wiz_id = odoo_jsonrpc(uid, password, "account.payment.register", "create", [{"journal_id": j_stripe, "payment_date": sale_date, "currency_id": eur_id}], {"context": ctx})
                 odoo_jsonrpc(uid, password, "account.payment.register", "action_create_payments", [[wiz_id]], {"context": ctx})
                 payment_state = "paid"
 
@@ -287,6 +304,7 @@ def create_sale_and_invoice(
         "status": "success",
         "sale_order_id": so_id,
         "sale_order_name": so_data["name"],
+        "subscription_ids": sub_ids,
         "invoice_ids": inv_ids,
         "net_amount_eur": round(so_data["amount_total"], 2),
         "payment_state": payment_state,
@@ -336,7 +354,9 @@ def get_financial_summary() -> Dict[str, Any]:
     ebitda = gross_profit - total_exp
     net_income = ebitda - bal_by_type.get("income_other", 0.0) - bal_by_type.get("expense_depreciation", 0.0)
 
-    subs_count = odoo_jsonrpc(uid, password, "sale.subscription", "search_count", [[("stage_id.type", "=", "in_progress")]])
+    active_subs = odoo_jsonrpc(uid, password, "sale.subscription", "search_read", [[("stage_id.type", "=", "in_progress")]], {"fields": ["recurring_total"]})
+    subs_count = len(active_subs)
+    mrr_eur = sum(float(s.get("recurring_total", 0.0)) for s in active_subs)
 
     return {
         "company": "Eruvia European Business School",
@@ -366,6 +386,7 @@ def get_financial_summary() -> Dict[str, Any]:
             "paid_capital": round(-bal_by_type.get("equity", 0.0), 2),
         },
         "active_installment_subscriptions": subs_count,
+        "mrr_installments_eur": round(mrr_eur, 2),
     }
 
 @mcp.tool()
