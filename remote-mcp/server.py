@@ -71,7 +71,9 @@ def odoo_jsonrpc(uid: int, password: str, model: str, method: str, args: List[An
 def _resolve_expense_account_code(category: str, description: str, supplier_name: str) -> str:
     """Mapea automáticamente la categoría del gasto al Plan de Cuentas formato VC de Eruvia."""
     txt = f"{category} {description} {supplier_name}".lower()
-    if any(k in txt for k in ["stripe", "pasarela fee", "comision stripe"]):
+    if any(k in txt for k in ["comisión bancaria", "comision bancaria", "wire", "bank fee", "foreign exchange fee"]):
+        return "620000"
+    if any(k in txt for k in ["pasarela fee", "comision stripe", "comisión stripe"]):
         return "501000"
     if any(k in txt for k in ["docente", "tutor", "profesor", "cogs"]):
         return "500000"
@@ -91,8 +93,6 @@ def _resolve_expense_account_code(category: str, description: str, supplier_name
         return "602000"
     if any(k in txt for k in ["saas", "telefon", "google workspace", "zadarma", "nanonoble"]):
         return "601000"
-    if any(k in txt for k in ["comisión bancaria", "comision bancaria", "fx", "bank fee", "wire"]):
-        return "620000"
     return "600000"
 
 def _find_journal_id(uid: int, password: str, via: str) -> Optional[int]:
