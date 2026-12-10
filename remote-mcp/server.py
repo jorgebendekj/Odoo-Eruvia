@@ -2,6 +2,8 @@ import os
 import secrets
 import datetime
 import contextvars
+import urllib.request
+import json
 import xmlrpc.client
 from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
@@ -42,6 +44,65 @@ def get_odoo():
     models = xmlrpc.client.ServerProxy(f"{ODOO_URL}/xmlrpc/2/object", allow_none=True)
     return uid, models, password
 
+def odoo_jsonrpc(uid: int, password: str, model: str, method: str, args: List[Any], kwargs: Optional[Dict[str, Any]] = None) -> Any:
+    """Ejecuta métodos de Odoo vía JSON-RPC (soporta métodos que devuelven None sin errores de marshaling)."""
+    payload = {
+        "jsonrpc": "2.0",
+        "method": "call",
+        "params": {
+            "service": "object",
+            "method": "execute_kw",
+            "args": [ODOO_DB, uid, password, model, method, args, kwargs or {}]
+        },
+        "id": 1
+    }
+    req = urllib.request.Request(
+        f"{ODOO_URL}/jsonrpc",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+    if "error" in res:
+        raise RuntimeError(res["error"].get("data", {}).get("message") or str(res["error"]))
+    return res.get("result")
+
+def _resolve_expense_account_code(category: str, description: str, supplier_name: str) -> str:
+    """Mapea automáticamente la categoría del gasto al Plan de Cuentas formato VC de Eruvia."""
+    txt = f"{category} {description} {supplier_name}".lower()
+    if any(k in txt for k in ["stripe", "pasarela fee", "comision stripe"]):
+        return "501000"
+    if any(k in txt for k in ["docente", "tutor", "profesor", "cogs"]):
+        return "500000"
+    if any(k in txt for k in ["consumo ia alumno", "tutor ia"]):
+        return "502000"
+    if any(k in txt for k in ["comision comercial", "afiliado", "closer"]):
+        return "621000"
+    if any(k in txt for k in ["publicidad", "marketing", "ads", "facebook", "meta", "google ads", "tiktok", "s&m"]):
+        return "962000"
+    if any(k in txt for k in ["r&d", "nube", "cloud", "software", "ia", "digitalocean", "hugging", "openai", "higgsfield", "elevenlabs", "desarrollo"]):
+        return "961000"
+    if any(k in txt for k in ["nómina", "nomina", "sueldo", "salario", "dirección", "direccion"]):
+        return "630000"
+    if any(k in txt for k in ["constitución", "constitucion", "legal", "abogado", "asesoría", "asesoria"]):
+        return "603000"
+    if any(k in txt for k in ["ancypel", "utamed", "membres", "acreditaci"]):
+        return "602000"
+    if any(k in txt for k in ["saas", "telefon", "google workspace", "zadarma", "nanonoble"]):
+        return "601000"
+    if any(k in txt for k in ["comisión bancaria", "comision bancaria", "fx", "bank fee", "wire"]):
+        return "620000"
+    return "600000"
+
+def _find_journal_id(uid: int, password: str, via: str) -> Optional[int]:
+    code_map = {"mercury": "MERC", "merc": "MERC", "stripe": "STRP", "strp": "STRP", "banco": "BNK1", "bnk1": "BNK1", "cash": "CSH1", "efectivo": "CSH1"}
+    jcode = code_map.get(via.strip().lower())
+    if not jcode:
+        return None
+    res = odoo_jsonrpc(uid, password, "account.journal", "search", [[("code", "=", jcode)]], {"limit": 1})
+    return res[0] if res else None
+
 # ==============================================================================
 # 1. HERRAMIENTAS MCP (CRM, VENTAS, GASTOS Y CONTABILIDAD)
 # ==============================================================================
@@ -52,24 +113,33 @@ def create_expense(
     description: str,
     amount: float,
     date: Optional[str] = None,
-    category: str = "Gastos Generales"
+    category: str = "Gastos Generales",
+    currency: str = "EUR",
+    paid_via: Optional[str] = None
 ) -> Dict[str, Any]:
-    """Registra un egreso o gasto de la empresa en Odoo y lo refleja en el Estado de Resultados."""
-    uid, models, password = get_odoo()
+    """Registra un gasto de la empresa en Odoo clasificándolo en el Plan VC (COGS, S&M, R&D, G&A) y opcionalmente lo paga desde mercury/stripe/banco."""
+    uid, _, password = get_odoo()
     expense_date = date or datetime.date.today().strftime("%Y-%m-%d")
 
-    partner_ids = models.execute_kw(ODOO_DB, uid, password, "res.partner", "search", [[("name", "ilike", supplier_name)]], {"limit": 1})
+    partner_ids = odoo_jsonrpc(uid, password, "res.partner", "search", [[("name", "ilike", supplier_name)]], {"limit": 1})
     if partner_ids:
         partner_id = partner_ids[0]
     else:
-        partner_id = models.execute_kw(ODOO_DB, uid, password, "res.partner", "create", [{
+        partner_id = odoo_jsonrpc(uid, password, "res.partner", "create", [{
             "name": supplier_name,
             "is_company": True,
             "supplier_rank": 1,
             "comment": f"Proveedor registrado vía Claude MCP ({category})"
         }])
 
-    account_ids = models.execute_kw(ODOO_DB, uid, password, "account.account", "search", [[("account_type", "=", "expense")]], {"limit": 1})
+    curr_code = (currency or "EUR").upper()
+    curr_ids = odoo_jsonrpc(uid, password, "res.currency", "search", [[("name", "=", curr_code)]], {"limit": 1})
+    currency_id = curr_ids[0] if curr_ids else False
+
+    acc_code = _resolve_expense_account_code(category, description, supplier_name)
+    account_ids = odoo_jsonrpc(uid, password, "account.account", "search", [[("code", "=", acc_code)]], {"limit": 1})
+    if not account_ids:
+        account_ids = odoo_jsonrpc(uid, password, "account.account", "search", [[("account_type", "=", "expense")]], {"limit": 1})
     account_id = account_ids[0] if account_ids else False
 
     line_vals = {
@@ -84,49 +154,218 @@ def create_expense(
         "move_type": "in_invoice",
         "partner_id": partner_id,
         "invoice_date": expense_date,
+        "date": expense_date,
         "ref": f"Claude MCP: {category}",
         "invoice_line_ids": [(0, 0, line_vals)]
     }
+    if currency_id:
+        invoice_vals["currency_id"] = currency_id
 
-    move_id = models.execute_kw(ODOO_DB, uid, password, "account.move", "create", [invoice_vals])
+    move_id = odoo_jsonrpc(uid, password, "account.move", "create", [invoice_vals])
+    status_msg = "Factura de gasto creada en borrador."
+    paid_status = "not_paid"
     try:
-        models.execute_kw(ODOO_DB, uid, password, "account.move", "action_post", [[move_id]])
-        status_msg = "Factura de gasto creada y contabilizada exitosamente."
-    except Exception:
-        status_msg = "Factura de gasto creada en borrador."
+        odoo_jsonrpc(uid, password, "account.move", "action_post", [[move_id]])
+        status_msg = f"Factura de gasto contabilizada en cuenta {acc_code}."
+        if paid_via:
+            j_id = _find_journal_id(uid, password, paid_via)
+            if j_id:
+                ctx = {"active_model": "account.move", "active_ids": [move_id]}
+                wiz_vals = {"journal_id": j_id, "payment_date": expense_date}
+                if currency_id:
+                    wiz_vals["currency_id"] = currency_id
+                wiz_id = odoo_jsonrpc(uid, password, "account.payment.register", "create", [wiz_vals], {"context": ctx})
+                odoo_jsonrpc(uid, password, "account.payment.register", "action_create_payments", [[wiz_id]], {"context": ctx})
+                paid_status = "paid"
+                status_msg += f" Pagada vía {paid_via}."
+    except Exception as e:
+        status_msg = f"Factura creada (detalle: {e})."
 
     return {
         "status": "success",
         "expense_id": move_id,
         "supplier": supplier_name,
         "amount": amount,
+        "currency": curr_code,
+        "account_code": acc_code,
+        "payment_state": paid_status,
         "date": expense_date,
         "message": status_msg
     }
 
 @mcp.tool()
+def create_sale_and_invoice(
+    customer_name: str,
+    product_code: str = "MBA-AI-CASH",
+    price_unit: Optional[float] = None,
+    scholarship_discount_eur: float = 0.0,
+    customer_email: Optional[str] = None,
+    customer_phone: Optional[str] = None,
+    lead_id: Optional[int] = None,
+    date: Optional[str] = None,
+    paid_via_stripe: bool = True,
+    stripe_fee_eur: float = 0.0
+) -> Dict[str, Any]:
+    """Registra una venta en EUR conectada a Ventas, Facturación, Suscripciones (si es MBA-AI-6M), Stripe y Reportes Financieros."""
+    uid, _, password = get_odoo()
+    sale_date = date or datetime.date.today().strftime("%Y-%m-%d")
+
+    domain = [("name", "ilike", customer_name)]
+    if customer_email:
+        domain = ["|", ("email", "ilike", customer_email), ("name", "ilike", customer_name)]
+    partner_ids = odoo_jsonrpc(uid, password, "res.partner", "search", [domain], {"limit": 1})
+    if partner_ids:
+        partner_id = partner_ids[0]
+    else:
+        p_vals = {"name": customer_name, "customer_rank": 1}
+        if customer_email:
+            p_vals["email"] = customer_email
+        if customer_phone:
+            p_vals["phone"] = customer_phone
+        partner_id = odoo_jsonrpc(uid, password, "res.partner", "create", [p_vals])
+
+    prod_ids = odoo_jsonrpc(uid, password, "product.product", "search", [[("default_code", "=", product_code)]], {"limit": 1})
+    if not prod_ids:
+        raise ValueError(f"Producto '{product_code}' no encontrado. Usa uno de: MBA-AI-CASH, MBA-AI-6M, CRS-AI-BIZ, CRS-ECOM-AI, CRS-SEO-AI, CRS-STOCK-AI, CRS-BUNDLE, B2B-TRAINING")
+    prod = odoo_jsonrpc(uid, password, "product.product", "read", [prod_ids, ["name", "list_price"]])[0]
+    unit_price = price_unit if price_unit is not None else prod["list_price"]
+
+    order_lines = [(0, 0, {
+        "product_id": prod["id"],
+        "name": prod["name"],
+        "product_uom_qty": 1.0,
+        "price_unit": unit_price,
+    })]
+    if scholarship_discount_eur and scholarship_discount_eur > 0:
+        sch_ids = odoo_jsonrpc(uid, password, "product.product", "search", [[("default_code", "=", "SCHOLARSHIP")]], {"limit": 1})
+        if sch_ids:
+            order_lines.append((0, 0, {
+                "product_id": sch_ids[0],
+                "name": "Beca al Talento Eruvia",
+                "product_uom_qty": 1.0,
+                "price_unit": -abs(scholarship_discount_eur),
+            }))
+
+    so_vals = {
+        "partner_id": partner_id,
+        "date_order": f"{sale_date} 12:00:00",
+        "order_line": order_lines,
+    }
+    if lead_id:
+        so_vals["opportunity_id"] = lead_id
+
+    so_id = odoo_jsonrpc(uid, password, "sale.order", "create", [so_vals])
+    odoo_jsonrpc(uid, password, "sale.order", "action_confirm", [[so_id]])
+
+    # Crear y contabilizar factura de cliente
+    inv_wiz = odoo_jsonrpc(uid, password, "sale.advance.payment.inv", "create", [{"advance_payment_method": "delivered"}], {"context": {"active_model": "sale.order", "active_ids": [so_id]}})
+    odoo_jsonrpc(uid, password, "sale.advance.payment.inv", "create_invoices", [[inv_wiz]], {"context": {"active_model": "sale.order", "active_ids": [so_id]}})
+
+    so_data = odoo_jsonrpc(uid, password, "sale.order", "read", [[so_id], ["name", "invoice_ids", "amount_total"]])[0]
+    inv_ids = so_data.get("invoice_ids", [])
+    payment_state = "not_paid"
+    if inv_ids:
+        odoo_jsonrpc(uid, password, "account.move", "write", [inv_ids, {"invoice_date": sale_date, "date": sale_date}])
+        odoo_jsonrpc(uid, password, "account.move", "action_post", [inv_ids])
+        if paid_via_stripe:
+            j_stripe = _find_journal_id(uid, password, "stripe")
+            if j_stripe:
+                ctx = {"active_model": "account.move", "active_ids": inv_ids}
+                wiz_id = odoo_jsonrpc(uid, password, "account.payment.register", "create", [{"journal_id": j_stripe, "payment_date": sale_date}], {"context": ctx})
+                odoo_jsonrpc(uid, password, "account.payment.register", "action_create_payments", [[wiz_id]], {"context": ctx})
+                payment_state = "paid"
+
+    if stripe_fee_eur and stripe_fee_eur > 0:
+        create_expense("Stripe", f"Comisión Stripe cobro {so_data['name']} ({customer_name})", stripe_fee_eur, date=sale_date, category="Comisión Stripe", currency="EUR", paid_via="stripe")
+
+    if lead_id and paid_via_stripe:
+        pago_stage = odoo_jsonrpc(uid, password, "crm.stage", "search", [[("name", "ilike", "Pagó")]], {"limit": 1})
+        if pago_stage:
+            odoo_jsonrpc(uid, password, "crm.lead", "write", [[lead_id], {"stage_id": pago_stage[0], "probability": 100.0}])
+
+    return {
+        "status": "success",
+        "sale_order_id": so_id,
+        "sale_order_name": so_data["name"],
+        "invoice_ids": inv_ids,
+        "net_amount_eur": round(so_data["amount_total"], 2),
+        "payment_state": payment_state,
+        "stripe_fee_eur": stripe_fee_eur,
+        "customer": customer_name
+    }
+
+@mcp.tool()
 def get_financial_summary() -> Dict[str, Any]:
-    """Obtiene un resumen financiero rápido de Eruvia (Total de Ingresos, Gastos y Margen Neto)."""
-    uid, models, password = get_odoo()
-    invoices = models.execute_kw(ODOO_DB, uid, password, "account.move", "search_read", [
-        [("move_type", "=", "out_invoice"), ("state", "=", "posted")]
-    ], {"fields": ["amount_total"]})
-    total_income = sum(inv.get("amount_total", 0.0) for inv in invoices)
+    """Obtiene el resumen financiero contable real en EUR de Eruvia (Caja por banco, P&L formato VC, Balance y Suscripciones activas)."""
+    uid, _, password = get_odoo()
 
-    bills = models.execute_kw(ODOO_DB, uid, password, "account.move", "search_read", [
-        [("move_type", "=", "in_invoice"), ("state", "=", "posted")]
-    ], {"fields": ["amount_total"]})
-    total_expenses = sum(b.get("amount_total", 0.0) for b in bills)
+    lines = odoo_jsonrpc(uid, password, "account.move.line", "search_read", [
+        [("parent_state", "=", "posted")]
+    ], {"fields": ["account_id", "balance"]})
 
-    net_profit = total_income - total_expenses
+    accounts = odoo_jsonrpc(uid, password, "account.account", "search_read", [[]], {"fields": ["id", "code", "name", "account_type"]})
+    acc_map = {a["id"]: a for a in accounts}
+
+    bal_by_code: Dict[str, float] = {}
+    bal_by_type: Dict[str, float] = {}
+    for ln in lines:
+        acc = acc_map.get(ln["account_id"][0]) if ln.get("account_id") else None
+        if not acc:
+            continue
+        b = float(ln.get("balance", 0.0))
+        code = acc.get("code", "")
+        atype = acc.get("account_type", "")
+        bal_by_code[code] = bal_by_code.get(code, 0.0) + b
+        bal_by_type[atype] = bal_by_type.get(atype, 0.0) + b
+
+    rev_mba_cash = -sum(v for k, v in bal_by_code.items() if k.startswith("400"))
+    rev_mba_rec = -sum(v for k, v in bal_by_code.items() if k.startswith("401"))
+    rev_courses = -sum(v for k, v in bal_by_code.items() if k.startswith("402"))
+    rev_b2b = -sum(v for k, v in bal_by_code.items() if k.startswith("403"))
+    rev_discounts = -sum(v for k, v in bal_by_code.items() if k.startswith("409"))
+    net_revenue = rev_mba_cash + rev_mba_rec + rev_courses + rev_b2b + rev_discounts
+
+    cogs = bal_by_type.get("expense_direct_cost", 0.0)
+    gross_profit = net_revenue - cogs
+    gross_margin_pct = round((gross_profit / net_revenue * 100.0), 2) if net_revenue else 0.0
+
+    opex_sm = bal_by_code.get("962000", 0.0) + bal_by_code.get("621000", 0.0)
+    opex_rd = bal_by_code.get("961000", 0.0)
+    total_exp = bal_by_type.get("expense", 0.0)
+    opex_ga = total_exp - opex_sm - opex_rd
+    ebitda = gross_profit - total_exp
+    net_income = ebitda - bal_by_type.get("income_other", 0.0) - bal_by_type.get("expense_depreciation", 0.0)
+
+    subs_count = odoo_jsonrpc(uid, password, "sale.subscription", "search_count", [[("stage_id.type", "=", "in_progress")]])
 
     return {
         "company": "Eruvia European Business School",
-        "total_income_euros": round(total_income, 2),
-        "total_expenses_euros": round(total_expenses, 2),
-        "net_profit_euros": round(net_profit, 2),
-        "total_client_invoices_count": len(invoices),
-        "total_expense_bills_count": len(bills)
+        "currency": "EUR",
+        "cash_balances_eur": {
+            "banco_principal_eur": round(bal_by_code.get("101401", 0.0), 2),
+            "mercury_bank_usd_eq_eur": round(bal_by_code.get("101405", 0.0), 2),
+            "stripe_eur": round(bal_by_code.get("101406", 0.0), 2),
+            "total_cash_eur": round(bal_by_type.get("asset_cash", 0.0), 2),
+        },
+        "pnl_ytd_eur": {
+            "net_revenue": round(net_revenue, 2),
+            "cogs": round(cogs, 2),
+            "gross_profit": round(gross_profit, 2),
+            "gross_margin_pct": gross_margin_pct,
+            "opex_sales_marketing": round(opex_sm, 2),
+            "opex_rd_tech": round(opex_rd, 2),
+            "opex_ga": round(opex_ga, 2),
+            "total_opex": round(total_exp, 2),
+            "ebitda": round(ebitda, 2),
+            "net_income": round(net_income, 2),
+        },
+        "balance_sheet_eur": {
+            "accounts_receivable": round(bal_by_type.get("asset_receivable", 0.0), 2),
+            "accounts_payable": round(-bal_by_type.get("liability_payable", 0.0), 2),
+            "deferred_revenue": round(-bal_by_code.get("212000", 0.0), 2),
+            "paid_capital": round(-bal_by_type.get("equity", 0.0), 2),
+        },
+        "active_installment_subscriptions": subs_count,
     }
 
 @mcp.tool()
